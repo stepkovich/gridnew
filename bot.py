@@ -51,8 +51,10 @@ from binance_sdk_derivatives_trading_usds_futures.websocket_api.models import (
 
 from config import (
     ENVIRONMENT, SYMBOLS, SYMBOL_SETTINGS, HEDGE_MODE,
-    MIN_ORDER_USD, MAX_ORDER_USD, BALANCE_USAGE_PERCENT,
+    MIN_ORDER_USD, MAX_ORDER_USD, NOTIONAL_PER_SIDE_PERCENT,
     SL_PAD_PERCENT,
+    CHASE_ENABLED, CHASE_PCT,
+    EMA_FILTER_ENABLED, EMA_SPAN_D,
     CRASH_RULE_ENABLED, CRASH_PERCENT, CRASH_WINDOW_MIN,
     CRASH_RECOVERY_PERCENT, CRASH_CAP_HOURS,
     WATCHDOG_TIMEOUT,
@@ -298,6 +300,59 @@ def grid_params(symbol: str) -> dict:
     return {"step": step, "band": band, "K": K}
 
 
+# =========================================================================
+# EMA-фильтр тренда (v3.0)
+# =========================================================================
+class EmaSideFilter:
+    """EMA по цене с периодом span_d дней; обновление не чаще раза в минуту.
+
+    Правило из бэктеста: лонг-сетка ставится только когда цена выше EMA,
+    шорт — ниже (выключенная сторона не держит grid-ордеров; открытые
+    лоты и их TP не трогаем — они закрываются своими TP). Именно связка
+    chase + этот фильтр дала плюс во всех 10 месяцах DOGE 2021-2026,
+    включая май-2021; chase без фильтра в мае-2021 умирал (мешок шорта
+    $483 на $100 капитала).
+    """
+
+    def __init__(self, span_d: float):
+        self.span_d = float(span_d)
+        self.alpha = 2.0 / (self.span_d * 1440.0 + 1.0)  # шаг — 1 минута
+        self.ema = None
+        self.last_min = -1
+        self.last_long = True
+        self.last_short = True
+        self.last_why = "ema не прогрета"
+
+    def check_state(self) -> dict:
+        """Текущее решение фильтра без обновления EMA (для главного цикла)."""
+        if self.ema is None:
+            return {"long": True, "short": True, "why": "ema не прогрета"}
+        return {"long": self.last_long, "short": self.last_short,
+                "why": self.last_why}
+
+    def update_and_check(self, price: Decimal, now_ms: int) -> dict:
+        """Скопить EMA по минутным отсчётам; вернуть {'long': bool, 'short': bool}."""
+        p = float(price)
+        minute = now_ms // 60000
+        if self.last_min < 0:
+            self.ema = p
+            self.last_min = minute
+        elif minute != self.last_min:
+            self.ema += self.alpha * (p - self.ema)
+            self.last_min = minute
+        # цена строго выше EMA -> лонг разрешён; строго ниже -> шорт.
+        # Равенство (в т.ч. самое первое обновление) -> обе стороны: фас
+        # сетки не останавливаем полностью
+        if p > self.ema:
+            ok_long, ok_short, why = True, False, "цена выше EMA"
+        elif p < self.ema:
+            ok_long, ok_short, why = False, True, "цена ниже EMA"
+        else:
+            ok_long, ok_short, why = True, True, "цена = EMA"
+        self.last_long, self.last_short, self.last_why = ok_long, ok_short, why
+        return {"long": ok_long, "short": ok_short, "why": why}
+
+
 def level_price(anchor: Decimal, step: Decimal, i: int, position_side: str) -> Decimal:
     """Цена i-го уровня (i=1..K) от якоря. LONG ниже, SHORT выше."""
     if position_side == "LONG":
@@ -320,30 +375,35 @@ def calculate_order_quantity(
     min_notional: Decimal,
     K_levels: int,
 ) -> tuple:
-    """Объём УРОВНЯ (равный на всех уровнях; в отличие от старого DCA-масштаба).
+    """Объём УРОВНЯ (равный на всех уровнях; v3.0 — от НОМИНАЛА, не от плеча).
 
+    v2.2 считала маржу (balance*usage) * leverage / 2 стороны и получала
+    номинал 2.5x баланса — бэктест показал, что 2.5x хуже 1x во всех
+    месяцах (минус множится на трендах). Теперь: номинал стороны =
+    NOTIONAL_PER_SIDE_PERCENT % баланса НА СИМВОЛ (как в бэктесте:
+    $50/сторону на $100 баланса, $6.25/уровень при K=8). Несколько
+    символов дают пропорционально больше суммарного номинала — при
+    leverage 5x худший случай маржи = 20% * число символов от баланса.
+    Плечо leverage остаётся только для маржи.
     Returns: (qty_str, notional, skipped)
     """
     min_order_usd = Decimal(MIN_ORDER_USD)
     max_order_usd = Decimal(MAX_ORDER_USD)
-    balance_usage = Decimal(BALANCE_USAGE_PERCENT) / Decimal("100")
 
     if available_balance is None:
         # защита: баланс неизвестен (запрос упал) — считать объём нельзя
         logging.warning(f"  {symbol}: баланс неизвестен (запрос упал) — sizing отложен")
         return ("", Decimal("0"), True)
 
-    usable_balance = available_balance * balance_usage
-    num_symbols = Decimal(len(SYMBOLS))
-    margin_per_symbol = usable_balance / num_symbols
-    notional_per_symbol = margin_per_symbol * Decimal(leverage)
-    notional_per_side = notional_per_symbol / Decimal("2")
+    side_notional = (available_balance
+                     * Decimal(NOTIONAL_PER_SIDE_PERCENT) / Decimal("100"))
     # равный объём: бюджет стороны делится на K уровней поровну
-    base_notional = notional_per_side / Decimal(K_levels)
+    base_notional = side_notional / Decimal(K_levels)
 
-    logging.info(f"  {symbol}: available={available_balance} usage={BALANCE_USAGE_PERCENT}% "
-                 f"leverage={leverage}x | side notional={notional_per_side:.2f} "
-                 f"over {K_levels} levels -> per level {base_notional:.2f}")
+    logging.info(f"  {symbol}: available={available_balance} "
+                 f"notional_side={NOTIONAL_PER_SIDE_PERCENT}% | side notional="
+                 f"{side_notional:.2f} over {K_levels} levels "
+                 f"-> per level {base_notional:.2f} (margin lev={leverage}x)")
 
     if base_notional > max_order_usd:
         logging.info(f"  {symbol}: per-level {base_notional:.2f} > MAX {max_order_usd} -> clamped")
@@ -1438,13 +1498,108 @@ async def _regen_grid_order(client, symbol, position_side, entry, tick, step_siz
 
 
 # =========================================================================
+# Chase: перенос якоря за ценой БЕЗ закрытия лотов (v3.0)
+# =========================================================================
+async def do_chase(client, ws_api_connection, symbol, sf, state, latest_prices,
+                   ema_filters=None):
+    """Цена ушла от якоря на CHASE_PCT% -> перенести якорь на текущую цену.
+
+    Отличие от коридорного recenter: grid-ордера снимаются и ставятся
+    заново вокруг новой цены, но позиции и TP-лоты НЕ закрываются —
+    их TP стоят на ценах входа*(1±step) и доживают самостоятельно.
+    Это главная правка по бэктесту: коридорный сброс тейкером съедал
+    -$53 на $100 за 5 месяцев (хронический убыток при каждом выходе
+    из коридора), chase на тех же данных дал +$58.
+    """
+    gp = grid_params(symbol)
+    K = gp["K"]
+    tick = sf[symbol]["tick_size"]
+    step_size = sf[symbol]["step_size"]
+    min_notional = sf[symbol].get("min_notional", Decimal("0"))
+    chase_dist = Decimal(str(CHASE_PCT)) / Decimal("100")
+
+    old_anchor = state["anchors"].get((symbol, "LONG")) or \
+        state["anchors"].get((symbol, "SHORT"))
+    anchor = Decimal(round_price(Decimal(latest_prices[symbol]), tick))
+
+    # 1. снять grid-ордера обеих сторон (GTX), TP-лоты (GTC) не трогаем
+    for ps in ("LONG", "SHORT"):
+        await cancel_grid_side(client, symbol, ps)
+
+    # 2. SL пересоздаётся по новому якорю (пока есть позиции)
+    for ps in ("LONG", "SHORT"):
+        pos = state["position_cache"].get((symbol, ps))
+        if pos:
+            old_trig = state["sl_tracking"].get((symbol, ps))
+            if old_trig:
+                await cancel_algo_sl(client, symbol, old_trig)
+            trig = compute_sl_trigger(symbol, anchor, tick, ps)
+            algo_id = await retry_api_call(
+                lambda tr=trig: place_stop_loss(ws_api_connection, symbol, ps, tr),
+                operation_name=f"chase replace SL {symbol} {ps}",
+                verify_already_placed=_make_verify_sl_exists(client, symbol, ps))
+            state["sl_tracking"][(symbol, ps)] = algo_id
+        else:
+            sl_id = state["sl_tracking"].pop((symbol, ps), None)
+            if sl_id:
+                await cancel_algo_sl(client, symbol, sl_id)
+
+    # 3. переставить grid-уровни вокруг нового якоря (емкость уровня —
+    #    от существующих живых ордеров и лотов, иначе от баланса)
+    level_qty_str = None
+    for ps in ("LONG", "SHORT"):
+        for e in state["level_tps"].get((symbol, ps), []):
+            level_qty_str = e["qty_str"]
+            break
+        if level_qty_str:
+            break
+    if level_qty_str is None:
+        balance = await get_available_balance(ws_api_connection)
+        if balance is None:
+            logging.warning(f"[CHASE] {symbol}: баланс недоступен — сетка отложена на 60с")
+            state["next_place_retry"][symbol] = time.time() + 60
+            state["anchors"].pop((symbol, "LONG"), None)
+            state["anchors"].pop((symbol, "SHORT"), None)
+            return
+        level_qty_str, _n, skipped = calculate_order_quantity(
+            balance, symbol, SYMBOL_SETTINGS[symbol]["leverage"], anchor,
+            step_size, sf[symbol].get("min_qty", Decimal("0")), min_notional, K)
+        if skipped:
+            logging.warning(f"[CHASE] {symbol}: объём ниже минимума — сетка отложена")
+            state["next_place_retry"][symbol] = time.time() + 60
+            state["anchors"].pop((symbol, "LONG"), None)
+            state["anchors"].pop((symbol, "SHORT"), None)
+            return
+
+    for ps in ("LONG", "SHORT"):
+        if ema_filters and symbol in ema_filters:
+            ok = ema_filters[symbol].check_state()
+            allowed = ok["long"] if ps == "LONG" else ok["short"]
+            if not allowed:
+                logging.info(f"[CHASE] {symbol} {ps}: сторона против EMA "
+                             f"({ok['why']}) — сетка этой стороны не ставится")
+                state["anchors"].pop((symbol, ps), None)
+                continue
+        orders = build_grid_orders(symbol, anchor, anchor, tick,
+                                   level_qty_str, step_size, K, min_notional, ps)
+        if orders:
+            place_orders_batched(client, symbol, orders)
+        state["anchors"][(symbol, ps)] = anchor
+
+    logging.info(f"[CHASE] {symbol}: якорь {old_anchor} -> {anchor} "
+                 f"(цена ушла на {CHASE_PCT}%), сетки переставлены, "
+                 f"лоты и TP не тронуты")
+
+
+# =========================================================================
 # Main
 # =========================================================================
 async def main():
     rest_url, ws_api_url, ws_streams_url = get_urls()
     api_key, api_secret = get_api_keys()
 
-    logging.info("Binance USDS-M Futures GRID v2.2 (dual, self-regenerating, band-recenter, anti-dup, time-sync)")
+    logging.info("Binance USDS-M Futures GRID v3.0 (dual, self-regenerating, "
+                 "chase-anchor, EMA-side-filter, notional-sizing, anti-dup, time-sync)")
     logging.info(f"environment: {ENVIRONMENT} | REST: {rest_url}")
     for s in SYMBOLS:
         gp = grid_params(s)
@@ -1611,6 +1766,18 @@ async def main():
         logging.error("No mark prices — cannot place grid. Exiting.")
         return
 
+    # --- EMA-фильтры по символам (v3.0) ---
+    ema_filters = {}
+    if EMA_FILTER_ENABLED:
+        for symbol in SYMBOLS:
+            ema_filters[symbol] = EmaSideFilter(EMA_SPAN_D)
+            if symbol in state["latest_prices"]:
+                ema_filters[symbol].update_and_check(
+                    state["latest_prices"][symbol],
+                    int(time.time() * 1000))
+        logging.info(f"EMA-фильтр включён: span={EMA_SPAN_D} д "
+                     f"(лонг выше EMA, шорт ниже; открытые лоты не трогаем)")
+
     # --- STEP 6: balance + начальная установка/восстановление сеток ---
     available_balance = None
     for _try in range(5):
@@ -1684,6 +1851,9 @@ async def main():
                     horizon = CRASH_WINDOW_MIN * 60 + 5
                     while w and w[0][0] < now - horizon:
                         w.popleft()
+                    if symbol in ema_filters:
+                        ema_filters[symbol].update_and_check(
+                            price, int(time.time() * 1000))
 
             for symbol in SYMBOLS:
                 stream = await ws_streams_connection.mark_price_stream(symbol=symbol.lower())
@@ -1974,15 +2144,44 @@ async def main():
                     # выход из коридора
                     gp = grid_params(symbol)
                     band = gp["band"]
+                    chase_dist = Decimal(str(CHASE_PCT)) / Decimal("100")
                     for ps in ("LONG", "SHORT"):
                         a = state["anchors"].get((symbol, ps))
                         if a is None or (symbol, ps) in state["crash_freeze"]:
                             continue
+                        # v3.0 chase: цена ушла от якоря на CHASE_PCT% ->
+                        # переносим якорь на цену, сетки переставляем,
+                        # лоты и TP НЕ закрываем (это и есть правка)
+                        if CHASE_ENABLED and abs(price / a - Decimal("1")) >= chase_dist:
+                            await do_chase(client, ws_api_connection, symbol,
+                                           symbol_filters, state, state["latest_prices"],
+                                           ema_filters)
+                            break
                         if price >= a * (Decimal("1") + band) or price <= a * (Decimal("1") - band):
                             await do_recenter(client, ws_api_connection, symbol,
                                               symbol_filters, state, state["latest_prices"],
                                               reason=f"выход из коридора ±{band*100:.0f}%")
                             break
+
+                    # v3.0 EMA-фильтр: сторона против тренда не держит
+                    # grid-ордеров (лоты и TP живут; когда цена вернётся
+                    # к EMA, секция E переставит сетку заново)
+                    if EMA_FILTER_ENABLED and symbol in ema_filters:
+                        ok = ema_filters[symbol].check_state()
+                        for ps in ("LONG", "SHORT"):
+                            key = (symbol, ps)
+                            if key not in state["anchors"]:
+                                continue
+                            allowed = ok["long"] if ps == "LONG" else ok["short"]
+                            if not allowed and key not in state["crash_freeze"]:
+                                n_cancelled = await cancel_grid_side(
+                                    client, symbol, ps)
+                                if n_cancelled:
+                                    logging.info(
+                                        f"[EMA] {symbol} {ps}: сторона против EMA "
+                                        f"({ok['why']}) — grid-ордера сняты "
+                                        f"({n_cancelled}), лоты и TP живут")
+                                    state["anchors"].pop(key, None)
 
                 # ---------- D. правило пролива (если включено) ----------
                 if CRASH_RULE_ENABLED:
@@ -2018,7 +2217,8 @@ async def main():
                                 del state["crash_freeze"][(symbol, "LONG")]
                                 logging.info(f"[CRASH] {symbol}: отскок LONG — ставим сетку")
                                 await _place_side_at(client, ws_api_connection, symbol,
-                                                     "LONG", symbol_filters, state)
+                                                     "LONG", symbol_filters, state,
+                                                     ema_filters)
 
                         # SHORT страдает при пампе вверх
                         fz = state["crash_freeze"].get((symbol, "SHORT"))
@@ -2039,7 +2239,8 @@ async def main():
                                 del state["crash_freeze"][(symbol, "SHORT")]
                                 logging.info(f"[CRASH] {symbol}: откат SHORT — ставим сетку")
                                 await _place_side_at(client, ws_api_connection, symbol,
-                                                     "SHORT", symbol_filters, state)
+                                                     "SHORT", symbol_filters, state,
+                                                     ema_filters)
 
                 # ---------- E. отложенная установка (после неудачного sizing) ----------
                 now = time.time()
@@ -2131,8 +2332,13 @@ async def main():
             continue
 
 
-async def _place_side_at(client, ws_api_connection, symbol, ps, symbol_filters, state):
-    """Поставить одну сторону сетки вокруг текущей цены (после отскока)."""
+async def _place_side_at(client, ws_api_connection, symbol, ps, symbol_filters, state,
+                         ema_filters=None):
+    """Поставить одну сторону сетки вокруг текущей цены (после отскока).
+
+    v3.0: если сторона против EMA-тренда — не ставить (лоты живут,
+    сетка вернётся, когда цена развернётся к EMA).
+    """
     if symbol not in symbol_filters or symbol not in state["latest_prices"]:
         return
     gp = grid_params(symbol)
@@ -2140,6 +2346,15 @@ async def _place_side_at(client, ws_api_connection, symbol, ps, symbol_filters, 
     tick, ssize = sf["tick_size"], sf["step_size"]
     min_notional = sf.get("min_notional", Decimal("0"))
     anchor = Decimal(round_price(Decimal(state["latest_prices"][symbol]), tick))
+
+    if ema_filters and symbol in ema_filters:
+        ok = ema_filters[symbol].check_state()
+        allowed = ok["long"] if ps == "LONG" else ok["short"]
+        if not allowed:
+            logging.info(f"[GRID] {symbol} {ps}: сторона против EMA ({ok['why']}) "
+                         f"— сетка не ставится, ждём возврата к EMA")
+            state["next_place_retry"][symbol] = time.time() + 60
+            return
 
     balance = await get_available_balance(ws_api_connection)
     if balance is None:
